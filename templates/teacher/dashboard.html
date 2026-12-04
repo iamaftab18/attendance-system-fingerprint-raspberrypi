@@ -356,6 +356,27 @@
   </div>
 </div>
 
+<!-- Student Face Verification Modal (fallback after 3 failed fingerprint scans) -->
+<div id="faceVerifyModal" class="modal-overlay hidden">
+  <div class="modal-box p-8 text-center">
+    <div class="w-16 h-16 rounded-2xl bg-gradient-to-br from-purple-400 to-purple-600 flex items-center justify-center mx-auto mb-4 shadow">
+      <i class="fas fa-user-check text-white text-2xl"></i>
+    </div>
+    <h3 class="font-display font-bold text-xl text-slate-800 mb-1">Verify by Face</h3>
+    <p class="text-slate-500 text-sm mb-4">Fingerprint failed 3 times. Look straight at the camera.</p>
+    <div class="fp-scanner mx-auto mb-4 w-72 h-56 flex items-center justify-center overflow-hidden relative" id="faceVerifyBox">
+      <img id="faceVerifyFeed" class="hidden w-full h-full object-cover rounded-xl" alt="Live camera preview">
+      <i class="fas fa-camera text-5xl text-primary-300" id="faceVerifyIcon"></i>
+    </div>
+    <p class="text-sm font-medium text-primary-600" id="faceVerifyStatus">Loading camera...</p>
+    <p class="text-xs text-slate-400 mb-6" id="faceVerifySubStatus">Position your face in the frame</p>
+    <div class="flex gap-3">
+      <button onclick="closeFaceVerifyModal()" class="flex-1 py-3 rounded-xl border border-slate-200 text-slate-600 text-sm font-semibold">Cancel</button>
+      <button id="faceVerifyBtn" onclick="runFaceVerification()" class="flex-1 btn-primary py-3 rounded-xl text-white text-sm font-semibold">Verify Face</button>
+    </div>
+  </div>
+</div>
+
 <script>
 // Clock
 setInterval(() => {
@@ -584,6 +605,12 @@ async function triggerScan(mode) {
     document.getElementById(subId).textContent = res.message;
     showToast(res.message, 'error');
 
+    if (res.face_verification_required) {
+      resetScannerBox();
+      openFaceVerifyModal();
+      return;
+    }
+
     if (res.camera_triggered) {
       showToast('⚠ Camera captured unauthorized attempt!', 'error');
     }
@@ -595,6 +622,110 @@ async function triggerScan(mode) {
       document.getElementById(subId).textContent = 'Students place finger here';
       scanInProgress = false;
     }, 2500);
+  }
+}
+
+function resetScannerBox() {
+  document.getElementById('inScannerBox').className = 'fp-scanner w-full h-36 flex flex-col items-center justify-center gap-2 mb-4 cursor-pointer';
+  document.getElementById('inIcon').className = 'fas fa-fingerprint text-4xl text-primary-300';
+  document.getElementById('inStatus').textContent = 'Click to scan fingerprint';
+  document.getElementById('inSubStatus').textContent = 'Students place finger here';
+  scanInProgress = false;
+}
+
+// ── Face fallback after 3 failed fingerprint attempts ──
+const FACE_VERIFY_BOX = 'fp-scanner mx-auto mb-4 w-72 h-56 flex items-center justify-center overflow-hidden relative';
+let faceVerifyTimer = null;
+let faceVerifyBusy = false;
+
+function setFaceVerifyState(boxState, iconClass, status, sub) {
+  document.getElementById('faceVerifyBox').className = boxState ? `${FACE_VERIFY_BOX} ${boxState}` : FACE_VERIFY_BOX;
+  if (iconClass) document.getElementById('faceVerifyIcon').className = iconClass;
+  document.getElementById('faceVerifyStatus').textContent = status;
+  document.getElementById('faceVerifySubStatus').textContent = sub;
+}
+
+function startFaceVerifyPreview() {
+  const img = document.getElementById('faceVerifyFeed');
+  const icon = document.getElementById('faceVerifyIcon');
+  img.onload = () => { icon.classList.add('hidden'); img.classList.remove('hidden'); };
+  img.onerror = () => { img.classList.add('hidden'); icon.classList.remove('hidden'); };
+  img.src = `/fingerprint/camera/preview?ts=${Date.now()}`;
+}
+
+function stopFaceVerifyPreview() {
+  const img = document.getElementById('faceVerifyFeed');
+  img.onload = null;
+  img.onerror = null;
+  img.src = '';
+  img.classList.add('hidden');
+  document.getElementById('faceVerifyIcon').classList.remove('hidden');
+}
+
+function openFaceVerifyModal() {
+  faceVerifyBusy = false;
+  document.getElementById('faceVerifyBtn').disabled = true;
+  document.getElementById('faceVerifyBtn').textContent = 'Verify Face';
+  setFaceVerifyState('', 'fas fa-camera text-5xl text-primary-300', 'Look at the camera', 'Checking will start in 3...');
+  openModal('faceVerifyModal');
+  startFaceVerifyPreview();
+
+  // Short countdown so the student can face the camera before capture starts.
+  let n = 3;
+  clearInterval(faceVerifyTimer);
+  faceVerifyTimer = setInterval(() => {
+    n -= 1;
+    if (n > 0) {
+      document.getElementById('faceVerifySubStatus').textContent = `Checking will start in ${n}...`;
+    } else {
+      clearInterval(faceVerifyTimer);
+      runFaceVerification();
+    }
+  }, 1000);
+}
+
+function closeFaceVerifyModal() {
+  clearInterval(faceVerifyTimer);
+  stopFaceVerifyPreview();
+  closeModal('faceVerifyModal');
+}
+
+window.addEventListener('pagehide', stopFaceVerifyPreview);
+
+async function runFaceVerification() {
+  if (faceVerifyBusy || !activeLectureId) return;
+  faceVerifyBusy = true;
+  clearInterval(faceVerifyTimer);
+  document.getElementById('faceVerifyBtn').disabled = true;
+  setFaceVerifyState('scanning', null, 'Verifying face...', 'Hold still and keep looking at the camera');
+
+  let res;
+  try {
+    res = await apiCall('/fingerprint/face/verify/student', 'POST', { lecture_id: activeLectureId });
+  } catch (e) {
+    res = { success: false, message: 'Could not reach the server', tries_left: 1 };
+  }
+  faceVerifyBusy = false;
+
+  if (res.success) {
+    stopFaceVerifyPreview();
+    setFaceVerifyState('success', 'fas fa-check-circle text-5xl text-green-500', res.student.name, `Marked present by face at ${res.in_time}`);
+    showToast(res.message, 'success');
+    refreshAttendance();
+    setTimeout(closeFaceVerifyModal, 2500);
+    return;
+  }
+
+  showToast(res.message, 'error');
+  if (res.tries_left > 0) {
+    setFaceVerifyState('error', null, 'Not recognized', `${res.message} (${res.tries_left} tr${res.tries_left === 1 ? 'y' : 'ies'} left)`);
+    document.getElementById('faceVerifyBtn').disabled = false;
+    document.getElementById('faceVerifyBtn').textContent = 'Try Again';
+  } else {
+    stopFaceVerifyPreview();
+    setFaceVerifyState('error', 'fas fa-times-circle text-5xl text-red-500', 'Verification failed', res.message);
+    if (res.camera_triggered) showToast('⚠ Camera captured unauthorized attempt!', 'error');
+    setTimeout(closeFaceVerifyModal, 3500);
   }
 }
 

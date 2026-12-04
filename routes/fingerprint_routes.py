@@ -54,16 +54,20 @@ def _grab_camera_frame():
         camera_manager.release()
 
 
-def _grab_camera_frames(count, delay=0.25):
+def _grab_camera_frames(count, delay=0.25, warmup=0):
     """Grab several frames from the shared camera, e.g. for face enrollment.
 
     Uses the same reference-counted handle as the live preview stream, so
     enrollment capture can run while a preview is still connected instead of
-    fighting it for exclusive access to the device.
+    fighting it for exclusive access to the device. `warmup` frames are read
+    and discarded first: a freshly opened webcam's first frames are often dark
+    or blurry while auto-exposure settles.
     """
     if not camera_manager.acquire():
         return []
     try:
+        for _ in range(warmup):
+            camera_manager.read_frame()
         frames = []
         for _ in range(count):
             frame = camera_manager.read_frame()
@@ -143,32 +147,78 @@ def capture_face_on_failure(lecture_id, context_label):
     return _save_evidence_frame(frame, context_label)
 
 
-def attempt_face_attendance(context_label):
-    """After repeated fingerprint failures, try to recognize the student's face
-    from the webcam so attendance can be marked directly. Falls back to saving
-    an evidence photo when no face is recognized.
-    """
-    from utils.face_recognizer import extract_face, recognize_face
+# ── Face fallback after repeated fingerprint failures ─────────────────────
 
-    frame = _grab_camera_frame()
-    if frame is None:
-        return {'status': 'no_camera', 'image': None}
+MAX_FINGERPRINT_ATTEMPTS = 3
+# How long (seconds) after the 3rd fingerprint failure face verification stays
+# unlocked for that lecture, and how many face tries are allowed in that window.
+FACE_FALLBACK_WINDOW_SECONDS = 120
+FACE_FALLBACK_MAX_TRIES = 3
+# Burst captured per face check: ~3 s of frames after a short warm-up.
+FACE_VERIFY_FRAMES = 15
+FACE_VERIFY_FRAME_DELAY = 0.2
+FACE_VERIFY_WARMUP_FRAMES = 5
+
+# lecture_id -> {'expires': monotonic deadline, 'tries': face tries used}
+face_fallback_state = {}
+
+
+def _unlock_face_fallback(lecture_id):
+    face_fallback_state[lecture_id] = {
+        'expires': time.monotonic() + FACE_FALLBACK_WINDOW_SECONDS,
+        'tries': 0,
+    }
+
+
+def _face_fallback_unlocked(lecture_id):
+    state = face_fallback_state.get(lecture_id)
+    if not state:
+        return False
+    if time.monotonic() > state['expires'] or state['tries'] >= FACE_FALLBACK_MAX_TRIES:
+        face_fallback_state.pop(lecture_id, None)
+        return False
+    return True
+
+
+def verify_student_by_face(context_label):
+    """Capture a short burst from the webcam and identify the student by face
+    against the samples captured at registration.
+
+    Returns {'status': 'matched', 'student': Student, ...} on success, or a
+    failure status with the path of a saved evidence photo.
+    """
+    from utils.face_recognizer import extract_face, identify_face
+
+    frames = _grab_camera_frames(FACE_VERIFY_FRAMES, delay=FACE_VERIFY_FRAME_DELAY,
+                                 warmup=FACE_VERIFY_WARMUP_FRAMES)
+    if not frames:
+        return {'status': 'no_camera', 'image': None,
+                'message': 'Camera not available. Check the USB webcam connection.'}
 
     try:
-        face = extract_face(frame)
+        faces = [f for f in (extract_face(frame) for frame in frames) if f is not None]
     except RuntimeError as e:
         print(f'[FaceRecognizer] {e}')
-        return {'status': 'detector_error', 'image': _save_evidence_frame(frame, context_label), 'message': str(e)}
+        return {'status': 'detector_error', 'image': _save_evidence_frame(frames[-1], context_label),
+                'message': f'Face detector is not set up correctly on this device: {e}'}
 
-    if face is None:
-        return {'status': 'no_face', 'image': _save_evidence_frame(frame, context_label)}
+    result = identify_face(faces)
+    print(f"[FaceRecognizer] Fallback check: {result['faces_seen']} face(s) in {len(frames)} frame(s), "
+          f"reason={result['reason']}, student={result['student_id']}, "
+          f"votes={result['matched_frames']}, best_distance={result['best_distance']}")
 
-    student_id, distance = recognize_face(face)
-    student = Student.query.get(student_id) if student_id is not None else None
-    if not student:
-        return {'status': 'unmatched', 'image': _save_evidence_frame(frame, context_label)}
+    student = Student.query.get(result['student_id']) if result['student_id'] is not None else None
+    if student:
+        return {'status': 'matched', 'student': student, 'distance': result['best_distance']}
 
-    return {'status': 'matched', 'student': student, 'distance': distance}
+    messages = {
+        'no_faces': 'No face detected. Look straight at the camera in good lighting.',
+        'no_model': 'No student faces are enrolled yet. Enroll faces from the Students page first.',
+        'ambiguous': 'Face matched more than one student. Please try again.',
+        'unmatched': 'Face not recognized as any enrolled student.',
+    }
+    return {'status': result['reason'], 'image': _save_evidence_frame(frames[-1], context_label),
+            'message': messages.get(result['reason'], 'Face not recognized.')}
 
 
 # ── Enroll Fingerprint ────────────────────────────────────────────────────
@@ -432,18 +482,16 @@ def scan_student():
         if position < 0 or accuracy < 50:
             count = fp_state['failed_attempts'].get(attempt_key, 0) + 1
             fp_state['failed_attempts'][attempt_key] = count
-            if count >= 3:
+            if count >= MAX_FINGERPRINT_ATTEMPTS:
                 fp_state['failed_attempts'][attempt_key] = 0
-                face_result = attempt_face_attendance('unknown_student')
-                if face_result['status'] == 'matched':
-                    return _record_attendance(face_result['student'], lecture, mode, via_face=True)
+                _unlock_face_fallback(lecture_id)
                 return jsonify({
                     'success': False,
-                    'message': 'Fingerprint failed 3 times and the face was not recognized. Camera capture attempted.',
-                    'camera_triggered': True,
-                    'image': face_result.get('image')
+                    'face_verification_required': True,
+                    'message': f'Fingerprint failed {MAX_FINGERPRINT_ATTEMPTS} times. Verify with face instead.',
+                    'attempts': count
                 })
-            return jsonify({'success': False, 'message': f'Fingerprint not recognized. Attempt {count}/3', 'attempts': count})
+            return jsonify({'success': False, 'message': f'Fingerprint not recognized. Attempt {count}/{MAX_FINGERPRINT_ATTEMPTS}', 'attempts': count})
 
         # Find student by fingerprint position
         student = Student.query.filter_by(fingerprint_id=position).first()
@@ -455,6 +503,50 @@ def scan_student():
 
     except Exception as e:
         return jsonify({'success': False, 'message': str(e)})
+
+
+@fp_bp.route('/face/verify/student', methods=['POST'])
+def verify_student_face():
+    """Face fallback for student attendance. Only allowed for a short window
+    after a lecture's fingerprint scan has failed MAX_FINGERPRINT_ATTEMPTS
+    times in a row, so face cannot be used to skip the fingerprint step.
+    """
+    if session.get('role') != 'teacher':
+        return jsonify({'success': False, 'message': 'Unauthorized'}), 403
+
+    data = request.get_json() or {}
+    try:
+        lecture_id = int(data.get('lecture_id'))
+    except (TypeError, ValueError):
+        return jsonify({'success': False, 'message': 'Lecture is required'})
+
+    lecture = Lecture.query.get(lecture_id)
+    if not lecture or lecture.status != 'active':
+        return jsonify({'success': False, 'message': 'Lecture is not active'})
+    if not _lecture_can_accept_attendance(lecture):
+        return jsonify({'success': False, 'message': f'Attendance is allowed only during lecture time ({lecture.start_time} - {lecture.end_time})'})
+    if not _face_fallback_unlocked(lecture_id):
+        return jsonify({'success': False, 'locked': True,
+                        'message': f'Face verification is only available after {MAX_FINGERPRINT_ATTEMPTS} failed fingerprint attempts. Scan the fingerprint again.'})
+
+    state = face_fallback_state[lecture_id]
+    state['tries'] += 1
+    tries_left = FACE_FALLBACK_MAX_TRIES - state['tries']
+
+    face_result = verify_student_by_face(f'lecture{lecture_id}_face_fallback')
+    if face_result['status'] == 'matched':
+        face_fallback_state.pop(lecture_id, None)
+        return _record_attendance(face_result['student'], lecture, 'in', via_face=True)
+
+    if tries_left <= 0:
+        face_fallback_state.pop(lecture_id, None)
+    return jsonify({
+        'success': False,
+        'message': face_result['message'],
+        'camera_triggered': bool(face_result.get('image')),
+        'image': face_result.get('image'),
+        'tries_left': max(tries_left, 0)
+    })
 
 
 def _record_attendance(student, lecture, mode, simulated=False, via_face=False):

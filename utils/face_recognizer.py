@@ -239,3 +239,56 @@ def recognize_face(face):
     if distance <= MATCH_DISTANCE_THRESHOLD:
         return student_id, distance
     return None, distance
+
+
+# Multi-frame identification: a single LBPH prediction on one webcam frame is
+# easily fooled by blur or a bad angle, so the fallback check votes across a
+# burst of frames and only accepts a student who wins clearly and repeatedly.
+MIN_MATCHING_FRAMES = 3
+MIN_VOTE_SHARE = 0.6
+
+
+def identify_face(face_crops):
+    """Identify one person from several normalized face crops of them.
+
+    Returns a dict:
+      student_id      - the identified student, or None
+      best_distance   - closest LBPH distance seen for that student (or overall)
+      faces_seen      - how many crops were supplied
+      matched_frames  - how many crops matched the winning student
+      reason          - 'matched', 'no_model', 'no_faces', 'unmatched' or 'ambiguous'
+    """
+    result = {'student_id': None, 'best_distance': None, 'faces_seen': len(face_crops),
+              'matched_frames': 0, 'reason': 'no_faces'}
+    if not face_crops:
+        return result
+    if _get_trained_recognizer() is None:
+        result['reason'] = 'no_model'
+        return result
+
+    votes, best = {}, {}
+    closest = None
+    for face in face_crops:
+        student_id, distance = recognize_face(face)
+        if distance is not None and (closest is None or distance < closest):
+            closest = distance
+        if student_id is None:
+            continue
+        votes[student_id] = votes.get(student_id, 0) + 1
+        if student_id not in best or distance < best[student_id]:
+            best[student_id] = distance
+
+    if not votes:
+        result.update(reason='unmatched', best_distance=closest)
+        return result
+
+    winner = max(votes, key=votes.get)
+    total_matched = sum(votes.values())
+    result.update(matched_frames=votes[winner], best_distance=best[winner])
+    if votes[winner] < MIN_MATCHING_FRAMES:
+        result['reason'] = 'unmatched'
+    elif votes[winner] / total_matched < MIN_VOTE_SHARE:
+        result['reason'] = 'ambiguous'
+    else:
+        result.update(student_id=winner, reason='matched')
+    return result
