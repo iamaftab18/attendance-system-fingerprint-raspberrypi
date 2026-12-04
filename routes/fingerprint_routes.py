@@ -154,9 +154,9 @@ MAX_FINGERPRINT_ATTEMPTS = 3
 # unlocked for that lecture, and how many face tries are allowed in that window.
 FACE_FALLBACK_WINDOW_SECONDS = 120
 FACE_FALLBACK_MAX_TRIES = 3
-# Burst captured per face check: ~3 s of frames after a short warm-up.
-FACE_VERIFY_FRAMES = 15
-FACE_VERIFY_FRAME_DELAY = 0.2
+# Burst captured per face check: ~4 s of frames after a short warm-up.
+FACE_VERIFY_FRAMES = 25
+FACE_VERIFY_FRAME_DELAY = 0.15
 FACE_VERIFY_WARMUP_FRAMES = 5
 
 # lecture_id -> {'expires': monotonic deadline, 'tries': face tries used}
@@ -187,7 +187,7 @@ def verify_student_by_face(context_label):
     Returns {'status': 'matched', 'student': Student, ...} on success, or a
     failure status with the path of a saved evidence photo.
     """
-    from utils.face_recognizer import extract_face, identify_face
+    from utils.face_recognizer import extract_face, identify_face, MATCH_DISTANCE_THRESHOLD
 
     frames = _grab_camera_frames(FACE_VERIFY_FRAMES, delay=FACE_VERIFY_FRAME_DELAY,
                                  warmup=FACE_VERIFY_WARMUP_FRAMES)
@@ -205,7 +205,9 @@ def verify_student_by_face(context_label):
     result = identify_face(faces)
     print(f"[FaceRecognizer] Fallback check: {result['faces_seen']} face(s) in {len(frames)} frame(s), "
           f"reason={result['reason']}, student={result['student_id']}, "
-          f"votes={result['matched_frames']}, best_distance={result['best_distance']}")
+          f"votes={result['matched_frames']}, best_distance={result['best_distance']}, "
+          f"threshold={MATCH_DISTANCE_THRESHOLD}")
+    print(f"[FaceRecognizer] Per-frame (student, distance): {result['frame_scores']}")
 
     student = Student.query.get(result['student_id']) if result['student_id'] is not None else None
     if student:
@@ -318,7 +320,7 @@ def enroll_face():
     if not student:
         return jsonify({'success': False, 'message': 'Student not found'})
 
-    frames = _grab_camera_frames(SAMPLES_PER_ENROLLMENT * 3, delay=0.2)
+    frames = _grab_camera_frames(SAMPLES_PER_ENROLLMENT * 3, delay=0.15, warmup=5)
     if not frames:
         return jsonify({'success': False, 'message': 'Camera not available. Check the USB webcam connection.'})
 

@@ -9,11 +9,28 @@ FACE_DATA_DIR = os.path.join(PROJECT_ROOT, 'face_data')
 SAMPLES_DIR = os.path.join(FACE_DATA_DIR, 'samples')
 MODEL_PATH = os.path.join(FACE_DATA_DIR, 'lbph_model.yml')
 FACE_SIZE = (200, 200)
-SAMPLES_PER_ENROLLMENT = 12
+SAMPLES_PER_ENROLLMENT = 20
+
+
+def _env_float(name, default):
+    try:
+        return float(os.environ.get(name, default))
+    except ValueError:
+        print(f'[FaceRecognizer] Ignoring invalid {name}={os.environ.get(name)!r}')
+        return float(default)
+
 
 # LBPH predict() returns a distance, not a confidence score - lower means a
-# closer match. Values above this are treated as "not recognized".
-MATCH_DISTANCE_THRESHOLD = 70
+# closer match. Values above this are treated as "not recognized". Real webcam
+# captures of the same person typically land around 60-90 with this model's
+# parameters, so 95 accepts genuine matches; the multi-frame vote and the
+# margin check below are what keep it from accepting the wrong student.
+# Tune on a device with FACE_MATCH_THRESHOLD (higher = easier to match).
+MATCH_DISTANCE_THRESHOLD = _env_float('FACE_MATCH_THRESHOLD', 95)
+
+# When several students are enrolled, the best student's distance must beat
+# the next-best *different* student's by at least this much in a frame.
+MATCH_MARGIN = _env_float('FACE_MATCH_MARGIN', 4)
 
 _face_cascade = None
 _eye_cascade = None
@@ -107,6 +124,11 @@ def _align_face(gray, x, y, w, h):
         left_eye, right_eye = right_eye, left_eye
 
     angle = np.degrees(np.arctan2(right_eye[1] - left_eye[1], right_eye[0] - left_eye[0]))
+    # Haar eye detection often mistakes eyebrows/nostrils/glasses for eyes; a
+    # big angle from that would rotate a perfectly upright face and make the
+    # same person look different between enrollment and verification.
+    if abs(angle) > 15:
+        return roi
     rotation = cv2.getRotationMatrix2D((w / 2, h / 2), angle, 1.0)
     return cv2.warpAffine(roi, rotation, (w, h), flags=cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
 
@@ -116,7 +138,7 @@ def extract_face(frame):
     crop (aligned to the eye line and lighting-corrected via CLAHE), or None.
     """
     gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-    faces = _get_face_cascade().detectMultiScale(gray, scaleFactor=1.2, minNeighbors=5, minSize=(80, 80))
+    faces = _get_face_cascade().detectMultiScale(gray, scaleFactor=1.1, minNeighbors=4, minSize=(60, 60))
     if len(faces) == 0:
         return None
     x, y, w, h = max(faces, key=lambda f: f[2] * f[3])
@@ -242,37 +264,73 @@ def recognize_face(face):
 
 
 # Multi-frame identification: a single LBPH prediction on one webcam frame is
-# easily fooled by blur or a bad angle, so the fallback check votes across a
-# burst of frames and only accepts a student who wins clearly and repeatedly.
-MIN_MATCHING_FRAMES = 3
+# easily fooled by blur or a bad angle, so the fallback check scores a burst
+# of frames and only accepts a student who wins clearly and repeatedly.
+MIN_MATCHING_FRAMES = 2
 MIN_VOTE_SHARE = 0.6
+
+
+def _per_student_distances(recognizer, face):
+    """Closest distance to each enrolled student for one face crop.
+
+    Uses predict_collect so we see every student's score, not just the
+    winner - that is what lets us check the winner beats the runner-up.
+    Falls back to plain predict() on OpenCV builds without the collector.
+    """
+    try:
+        collector = cv2.face.StandardCollector_create()
+        recognizer.predict_collect(face, collector)
+        distances = {}
+        for label, distance in collector.getResults(True):
+            label = int(label)
+            if label not in distances or distance < distances[label]:
+                distances[label] = float(distance)
+        return distances
+    except Exception:
+        label, distance = recognizer.predict(face)
+        return {int(label): float(distance)}
 
 
 def identify_face(face_crops):
     """Identify one person from several normalized face crops of them.
 
+    A frame votes for a student when that student is the closest match,
+    within MATCH_DISTANCE_THRESHOLD, and (if other students are enrolled)
+    ahead of the next-best student by MATCH_MARGIN.
+
     Returns a dict:
       student_id      - the identified student, or None
-      best_distance   - closest LBPH distance seen for that student (or overall)
+      best_distance   - closest distance seen for the winner (or overall)
       faces_seen      - how many crops were supplied
-      matched_frames  - how many crops matched the winning student
+      matched_frames  - how many crops voted for the winning student
+      frame_scores    - per-frame (best student, distance) for tuning/logs
       reason          - 'matched', 'no_model', 'no_faces', 'unmatched' or 'ambiguous'
     """
     result = {'student_id': None, 'best_distance': None, 'faces_seen': len(face_crops),
-              'matched_frames': 0, 'reason': 'no_faces'}
+              'matched_frames': 0, 'frame_scores': [], 'reason': 'no_faces'}
     if not face_crops:
         return result
-    if _get_trained_recognizer() is None:
+    recognizer = _get_trained_recognizer()
+    if recognizer is None:
         result['reason'] = 'no_model'
         return result
 
     votes, best = {}, {}
     closest = None
     for face in face_crops:
-        student_id, distance = recognize_face(face)
-        if distance is not None and (closest is None or distance < closest):
+        distances = _per_student_distances(recognizer, face)
+        if not distances:
+            continue
+        ranked = sorted(distances.items(), key=lambda item: item[1])
+        student_id, distance = ranked[0]
+        runner_up = ranked[1][1] if len(ranked) > 1 else None
+        result['frame_scores'].append((student_id, round(distance, 1)))
+
+        if closest is None or distance < closest:
             closest = distance
-        if student_id is None:
+        if distance > MATCH_DISTANCE_THRESHOLD:
+            continue
+        if runner_up is not None and runner_up - distance < MATCH_MARGIN:
             continue
         votes[student_id] = votes.get(student_id, 0) + 1
         if student_id not in best or distance < best[student_id]:
